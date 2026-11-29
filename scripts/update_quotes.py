@@ -12,6 +12,7 @@
 import http.cookiejar
 import json
 import os
+import re
 import sys
 import time
 import urllib.parse
@@ -29,6 +30,7 @@ TWSE_EXDIV = "https://openapi.twse.com.tw/v1/exchangeReport/TWT48U_ALL"
 TWSE_BWIBBU = "https://openapi.twse.com.tw/v1/exchangeReport/BWIBBU_ALL"
 TWSE_LIMITS = "https://openapi.twse.com.tw/v1/exchangeReport/TWT84U"
 TWSE_NOLIMIT = "https://openapi.twse.com.tw/v1/exchangeReport/TWT88U"
+TWSE_FUND_MASTER = "https://openapi.twse.com.tw/v1/opendata/t187ap47_L"
 TPEX_PERATIO = "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_peratio_analysis"
 TPEX_PUNISH = "https://www.tpex.org.tw/openapi/v1/tpex_disposal_information"
 TPEX_NOTICE = "https://www.tpex.org.tw/openapi/v1/tpex_trading_warning_information"
@@ -38,6 +40,8 @@ TPEX_EXDIV = "https://www.tpex.org.tw/openapi/v1/tpex_exright_prepost"
 TPEX_NOLIMIT = "https://www.tpex.org.tw/openapi/v1/tpex_ipo_no_limit"
 MIS_HOME = "https://mis.twse.com.tw/stock/index.jsp"
 MIS_API = "https://mis.twse.com.tw/stock/api/getStockInfo.jsp"
+MIS_ETF = "https://mis.twse.com.tw/stock/data/all_etf.txt"
+SITCA_NAV = "https://www.sitca.org.tw/ROC/Industry/IN2106.aspx?pid=IN2213_02"
 OUT = os.path.join(os.path.dirname(__file__), "..", "data", "quotes.json")
 META_OUT = os.path.join(os.path.dirname(__file__), "..", "data", "meta.json")
 UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126 Safari/537.36"
@@ -312,6 +316,67 @@ def build_meta(q):
             e_d = alt
         if s and e_d:
             entry(code)["noLimit"] = [s, e_d]
+
+    # ── ETF 收盤／預估淨值（先抓證交所 all_etf.txt 涵蓋全市場上市＋上櫃 ETF，再以投信投顧公會 SITCA 當日公告正式淨值覆蓋）──
+    latest_ymd = ""
+    for v in q.values():
+        d = v[8] if len(v) > 8 else ""
+        if len(d) == 8 and d.isdigit() and d > latest_ymd:
+            latest_ymd = d
+
+    try:
+        raw = get(f"{MIS_ETF}?{int(time.time() * 1000)}", referer="https://mis.twse.com.tw/stock/etf_nav.jsp?ex=tse")
+        etf_data = json.loads(raw)
+        for g in etf_data.get("a1") or []:
+            for it in (g or {}).get("msgArray") or []:
+                code = str((it or {}).get("a") or "").strip().upper()
+                if code not in q:
+                    continue
+                nv = num(it.get("f"))
+                if not nv:
+                    continue
+                pnv = num(it.get("h"))
+                ymd = roc_to_ymd(it.get("i"))
+                tm = str(it.get("j") or "").strip()
+                entry(code)["nav"] = [round(nv, 4), round(pnv, 4) if pnv is not None else None, ymd, 0, tm]
+    except Exception as e:  # noqa: BLE001
+        print(f"MIS all_etf: {e}", file=sys.stderr)
+
+    if latest_ymd:
+        try:
+            tax_to_code = {}
+            for r in fetch_json(TWSE_FUND_MASTER, "t187ap47_L"):
+                tid = (r.get("基金統一編號") or "").strip()
+                code = (r.get("基金代號") or "").strip().upper()
+                if tid and code in q:
+                    tax_to_code[tid] = code
+            if tax_to_code:
+                sitca_opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+                page = sitca_opener.open(urllib.request.Request(SITCA_NAV, headers={"User-Agent": UA}), timeout=20).read().decode("utf-8", errors="replace")
+                flds = dict(re.findall(r'<input[^>]+name="([^"]+)"[^>]*value="([^"]*)"', page))
+                if "__VIEWSTATE" in flds and "__EVENTVALIDATION" in flds:
+                    payload = urllib.parse.urlencode({
+                        "__VIEWSTATE": flds["__VIEWSTATE"],
+                        "__VIEWSTATEGENERATOR": flds.get("__VIEWSTATEGENERATOR", ""),
+                        "__EVENTVALIDATION": flds["__EVENTVALIDATION"],
+                        "ctl00$ContentPlaceHolder1$txtQ_Date": latest_ymd,
+                        "ctl00$ContentPlaceHolder1$ddlQ_Comid": "",
+                        "ctl00$ContentPlaceHolder1$BtnQuery": "查詢",
+                    }).encode()
+                    req = urllib.request.Request(
+                        SITCA_NAV, data=payload,
+                        headers={"User-Agent": UA, "Content-Type": "application/x-www-form-urlencoded", "Referer": SITCA_NAV},
+                    )
+                    res_html = sitca_opener.open(req, timeout=25).read().decode("utf-8", errors="replace")
+                    for tr in re.findall(r"<tr[^>]*class=DT(?:odd|even)[^>]*>(.*?)</tr>", res_html, re.S):
+                        tds = [re.sub(r"<[^>]+>", "", td).strip() for td in re.findall(r"<td[^>]*>(.*?)</td>", tr, re.S)]
+                        if len(tds) >= 9 and tds[4] in tax_to_code:
+                            nv = num(tds[7])
+                            if nv:
+                                pnv = num(tds[8])
+                                entry(tax_to_code[tds[4]])["nav"] = [round(nv, 4), round(pnv, 4) if pnv is not None else None, latest_ymd, 1, ""]
+        except Exception as e:  # noqa: BLE001
+            print(f"SITCA nav: {e}", file=sys.stderr)
 
     return {"holidays": sorted(holidays), "m": m}
 
