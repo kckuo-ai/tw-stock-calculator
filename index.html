@@ -79,6 +79,13 @@ label{display:block;font-size:12px;color:var(--sub);margin-bottom:4px}
 .q-nav b{color:var(--ink);font-weight:700;font-size:15px;font-variant-numeric:tabular-nums}
 .q-nav b.pos{color:var(--up)} .q-nav b.neg{color:var(--down)}
 .q-nav .nt{font-size:11px;margin-left:auto}
+.q-badges{display:inline-flex;gap:4px;align-items:center;flex-wrap:wrap}
+.q-badge{font-size:11px;font-weight:600;padding:2px 7px;border-radius:999px;line-height:1.3}
+.q-badge.warn{background:var(--up-soft);color:var(--up)}
+.q-badge.info{background:var(--hl);color:var(--ink)}
+.q-alerts{display:flex;flex-wrap:wrap;gap:6px 12px;margin-top:8px;padding:7px 10px;border-radius:10px;background:var(--up-soft);color:var(--ink);font-size:12px;line-height:1.5}
+.q-alerts b{color:var(--up);font-weight:600}
+.q-alerts .al-info b{color:var(--accent)}
 .q-act{display:flex;gap:8px;margin-top:10px;flex-wrap:wrap}
 .q-act .btn{padding:8px 12px;font-size:13px}
 .stamp{font-size:12px;color:var(--sub);align-self:center;font-variant-numeric:tabular-nums}
@@ -171,12 +178,13 @@ footer{text-align:center;font-size:12px;color:var(--sub);padding:10px 0 30px}
     <div class="msg" id="msg"></div>
     <div class="quote" id="quote">
       <div class="q-top">
-        <span class="q-name" id="qName">-</span><span class="q-code" id="qCode"></span>
+        <span class="q-name" id="qName">-</span><span class="q-code" id="qCode"></span><span class="q-badges" id="qBadges"></span>
         <span class="q-price" id="qPrice">-</span>
       </div>
       <div class="q-top" style="justify-content:flex-end"><span class="q-chg" id="qChg"></span></div>
       <div class="q-meta" id="qMeta"></div>
       <div class="q-nav" id="qNav" hidden></div>
+      <div class="q-alerts" id="qAlerts" hidden></div>
       <div class="q-act">
         <button class="btn ghost" id="asBuy">以現價為買入價</button>
         <button class="btn ghost" id="asSell">以現價為賣出價</button>
@@ -310,7 +318,7 @@ footer{text-align:center;font-size:12px;color:var(--sub);padding:10px 0 30px}
       <p>報價依序嘗試證交所即時資料、Yahoo 股價，都取不到時改用本站每日自動更新的收盤價。實際手續費、稅額以券商對帳單為準；漲跌停以昨收 ±10% 估算，處置股或新上市首五日等例外不適用。信用交易限整股（零股不得融資融券）；成數、利率與融券手續費依券商及個股公告而異，可在設定中調整；融券遇強制回補或標借時另有費用未列入。代碼 00 開頭自動判為 ETF，00 開頭且結尾為 B／C（債券型／外幣債券型）判為債券 ETF；槓桿（L）、反向（R）債券 ETF 仍課 1‰。手續費折扣以成交時直接折抵計算；若你的券商採「月退」，成交當下會先收原價手續費，折讓金額於次月退回，總成本相近。</p>
     </details>
   </section>
-  <footer>無廣告 · 無追蹤 · 設定只存在你的裝置 · 可加入主畫面離線使用<br>版本 v33（2026-11-27）</footer>
+  <footer>無廣告 · 無追蹤 · 設定只存在你的裝置 · 可加入主畫面離線使用<br>版本 v34（2026-11-29）</footer>
 </main>
 
 <button class="upd" id="upd" hidden></button>
@@ -498,7 +506,13 @@ function curMin(){
 }
 function limitsC(){
   if (!S.quote || !S.quote.prev) return {};
+  const m = metaFor(S.quote.code);
+  if (m && m.noLimit){
+    const today = tpeNow().day;
+    if (today >= m.noLimit[0] && today <= m.noLimit[1]) return {};
+  }
   if (S.quote.hi && S.quote.lo) return { hi: toC(S.quote.hi), lo: toC(S.quote.lo) };
+  if (m && m.hi && m.lo) return { hi: toC(m.hi), lo: toC(m.lo) };
   return C.limits(toC(S.quote.prev), S.kind);
 }
 
@@ -755,6 +769,21 @@ function loadLocal(){
   if (!localQ) localQ = getJSON('data/quotes.json?_=' + Math.floor(Date.now() / 600000), 10000).catch(() => null);
   return localQ;
 }
+// 證交所 OpenAPI 補充資料：官方休市表、處置／注意、停資停券、當沖暫停、除權息預告、本益比／殖利率／淨值比、官方漲跌停
+let metaDB = null, metaHolidays = new Set(), metaReq = null;
+function metaFor(code){ return (metaDB && metaDB.m && code) ? metaDB.m[code] || null : null; }
+function loadMeta(){
+  if (!metaReq) metaReq = getJSON('data/meta.json?_=' + Math.floor(Date.now() / 600000), 10000)
+    .then(d => {
+      if (d){
+        metaDB = d;
+        metaHolidays = new Set(Array.isArray(d.holidays) ? d.holidays : []);
+        if (S.quote){ showQuote(); render(); }
+      }
+      return d;
+    }).catch(() => null);
+  return metaReq;
+}
 
 function parseMIS(j){
   const it = (j && j.msgArray || []).find(x => x.n && (num(x.z) || num(x.y) || firstOf(x.b) || firstOf(x.a)));
@@ -968,10 +997,19 @@ $('code').addEventListener('input', suggest);
 $('sugg').addEventListener('click', e => { const b = e.target.closest('[data-sg]'); if (b){ $('code').value = b.dataset.sg; lookup(b.dataset.sg); } });
 document.addEventListener('click', e => { if (!e.target.closest('#sugg') && e.target.id !== 'code') hideSugg(); });
 
+const fmtMd = ymd => (ymd && ymd.length === 8) ? `${ymd.slice(4,6)}/${ymd.slice(6)}` : (ymd || '');
 function showQuote(){
   const q = S.quote; if (!q) return;
+  const m = metaFor(q.code);
+  const today = tpeNow().day;
+  const isNoLimit = !!(m && m.noLimit && today >= m.noLimit[0] && today <= m.noLimit[1]);
   $('quote').classList.add('show');
   $('qName').textContent = q.name; $('qCode').textContent = `${q.code}・${q.market}`;
+  const badges = [];
+  if (m && m.punish) badges.push(`<span class="q-badge warn" title="處置期間 ${esc(m.punish)}">處置</span>`);
+  if (m && m.notice) badges.push('<span class="q-badge info">注意</span>');
+  if (isNoLimit) badges.push('<span class="q-badge info">無漲跌幅</span>');
+  $('qBadges').innerHTML = badges.join('');
   $('qPrice').textContent = q.price ? q.price.toFixed(2) : '-';
   const ch = q.price && q.prev ? q.price - q.prev : 0, pct = q.prev ? ch / q.prev : 0;
   $('qPrice').className = 'q-price ' + sign(ch);
@@ -982,8 +1020,19 @@ function showQuote(){
   $('qMeta').innerHTML = [
     `昨收 <b>${f(q.prev)}</b>`, `開 <b>${f(q.open)}</b>`, `高 <b>${f(q.high)}</b>`, `低 <b>${f(q.low)}</b>`,
     L.hi ? `漲停 <b class="pos">${fmtP(L.hi)}</b>` : '', L.lo ? `跌停 <b class="neg">${fmtP(L.lo)}</b>` : '',
-    q.vol ? `量 <b>${fmtN(q.vol)}</b> 張` : '', `<span>${esc(q.source)} ${esc(q.time || '')}${q.fromBid ? '（此快照無成交，暫以委買價顯示）' : q.noTrade && q.lastTrade ? `（成交價沿用 ${esc(String(q.lastTrade).slice(-8))}）` : q.lastTrade && q.snap && q.lastTrade !== q.snap.slice(8) ? `・成交 ${esc(q.lastTrade)}` : ''}</span>`
+    q.vol ? `量 <b>${fmtN(q.vol)}</b> 張` : '',
+    m && m.pe != null ? `本益比 <b>${m.pe}</b>` : '',
+    m && m.dy != null ? `殖利率 <b>${m.dy}%</b>` : '',
+    m && m.pb != null ? `淨值比 <b>${m.pb}</b>` : '',
+    `<span>${esc(q.source)} ${esc(q.time || '')}${q.fromBid ? '（此快照無成交，暫以委買價顯示）' : q.noTrade && q.lastTrade ? `（成交價沿用 ${esc(String(q.lastTrade).slice(-8))}）` : q.lastTrade && q.snap && q.lastTrade !== q.snap.slice(8) ? `・成交 ${esc(q.lastTrade)}` : ''}</span>`
   ].filter(Boolean).join('');
+  const alerts = [];
+  if (m && m.punish) alerts.push(`<span><b>處置股</b> ${esc(m.punish)}</span>`);
+  if (m && m.stopMargin) alerts.push(`<span><b>停資停券</b> ${esc(fmtMd(m.stopMargin[0]))}–${esc(fmtMd(m.stopMargin[1]))}${m.stopMargin[2] ? `（${esc(m.stopMargin[2])}）` : ''}</span>`);
+  if (m && m.stopDtSell) alerts.push(`<span><b>暫停先賣後買當沖</b> ${esc(fmtMd(m.stopDtSell[0]))}–${esc(fmtMd(m.stopDtSell[1]))}${m.stopDtSell[2] ? `（${esc(m.stopDtSell[2])}）` : ''}</span>`);
+  if (m && m.exDiv) alerts.push(`<span class="al-info"><b>除${esc(m.exDiv[1] || '權息')}預告</b> ${esc(fmtMd(m.exDiv[0]))}${m.exDiv[2] != null ? `（現金 ${m.exDiv[2]} 元）` : ''}</span>`);
+  $('qAlerts').innerHTML = alerts.join('');
+  $('qAlerts').hidden = !alerts.length;
   showNav();
 }
 
@@ -1050,7 +1099,7 @@ function tpeNow(){
 function marketOpen(){
   const t = tpeNow();
   if (t.wd === 'Sat' || t.wd === 'Sun') return false;
-  if (store.get('holiday', '') === t.day) return false;   // 平日休市（由報價日期判斷）
+  if (metaHolidays.has(t.day) || store.get('holiday', '') === t.day) return false;   // 官方休市表或報價日期判斷
   return t.min >= 8 * 60 + 30 && t.min < 13 * 60 + 35;
 }
 // 收盤後只再抓一次最終收盤價，之後停止更新，到下一個交易時段自動恢復
@@ -1146,7 +1195,7 @@ if (qs.get('shares')) S.shares = qs.get('shares');
 if (!['cash','margin','short','dt'].includes(S.mode)) S.mode = 'cash';
 if (!['long','short'].includes(S.dtDir)) S.dtDir = 'long';
 syncKind();
-setInputs(); drawRecent(); render(); loadLocal();
+setInputs(); drawRecent(); render(); loadLocal(); loadMeta();
 if (qs.get('code')){ $('code').value = qs.get('code'); lookup(qs.get('code')); }
 else if (store.get('auto', false)){
   // 自動更新開啟時，重新打開網頁就接著追蹤上次查詢的股票
@@ -1157,7 +1206,7 @@ else if (store.get('auto', false)){
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).catch(() => {});
 
 // ── 新版檢查：開啟或切回網頁時比對伺服器上的版本，有新版就顯示更新按鈕 ──
-const VER = 'v33';
+const VER = 'v34';
 let lastCheck = 0;
 async function checkUpdate(){
   if (Date.now() - lastCheck < 60000) return;

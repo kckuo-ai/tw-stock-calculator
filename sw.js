@@ -1,5 +1,5 @@
 // Service Worker：提供離線 App Shell 與最近收盤資料快取
-const CACHE_NAME = 'tw-stock-calc-v33';
+const CACHE_NAME = 'tw-stock-calc-v34';
 const APP_SHELL = [
   './',
   './index.html',
@@ -27,6 +27,12 @@ self.addEventListener('activate', (event) => {
   );
 });
 
+function dataCacheKey(pathname) {
+  if (pathname.endsWith('/data/quotes.json')) return './data/quotes.json';
+  if (pathname.endsWith('/data/meta.json')) return './data/meta.json';
+  return null;
+}
+
 self.addEventListener('fetch', (event) => {
   const req = event.request;
   if (req.method !== 'GET') return;
@@ -37,21 +43,22 @@ self.addEventListener('fetch', (event) => {
   // 版本檢查請求不經由快取，確保能偵測到伺服器新版
   if (url.searchParams.has('_v')) return;
 
+  const dataKey = dataCacheKey(url.pathname);
+
   // 靜態資源與收盤資料採 Network-First，離線時自動回退到快取
   event.respondWith(
     fetch(req)
       .then((res) => {
         if (res && res.ok && res.type === 'basic') {
           const copy = res.clone();
-          const cacheKey = url.pathname.endsWith('/data/quotes.json') ? './data/quotes.json' : req;
-          caches.open(CACHE_NAME).then((cache) => cache.put(cacheKey, copy)).catch(() => {});
+          caches.open(CACHE_NAME).then((cache) => cache.put(dataKey || req, copy)).catch(() => {});
         }
         return res;
       })
       .catch(async () => {
         const cache = await caches.open(CACHE_NAME);
-        if (url.pathname.endsWith('/data/quotes.json')) {
-          return (await cache.match('./data/quotes.json')) || Response.error();
+        if (dataKey) {
+          return (await cache.match(dataKey)) || Response.error();
         }
         if (req.mode === 'navigate') {
           return (await cache.match('./index.html')) || (await cache.match('./')) || Response.error();

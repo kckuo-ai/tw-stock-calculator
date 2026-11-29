@@ -20,9 +20,26 @@ from datetime import datetime, timedelta, timezone
 
 TWSE = "https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL"
 TPEX = "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_daily_close_quotes"
+TWSE_HOLIDAY = "https://openapi.twse.com.tw/v1/holidaySchedule/holidaySchedule"
+TWSE_PUNISH = "https://openapi.twse.com.tw/v1/announcement/punish"
+TWSE_NOTICE = "https://openapi.twse.com.tw/v1/announcement/notice"
+TWSE_STOP_MARGIN = "https://openapi.twse.com.tw/v1/exchangeReport/BFI84U"
+TWSE_STOP_DT = "https://openapi.twse.com.tw/v1/exchangeReport/TWTBAU1"
+TWSE_EXDIV = "https://openapi.twse.com.tw/v1/exchangeReport/TWT48U_ALL"
+TWSE_BWIBBU = "https://openapi.twse.com.tw/v1/exchangeReport/BWIBBU_ALL"
+TWSE_LIMITS = "https://openapi.twse.com.tw/v1/exchangeReport/TWT84U"
+TWSE_NOLIMIT = "https://openapi.twse.com.tw/v1/exchangeReport/TWT88U"
+TPEX_PERATIO = "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_peratio_analysis"
+TPEX_PUNISH = "https://www.tpex.org.tw/openapi/v1/tpex_disposal_information"
+TPEX_NOTICE = "https://www.tpex.org.tw/openapi/v1/tpex_trading_warning_information"
+TPEX_STOP_MARGIN = "https://www.tpex.org.tw/openapi/v1/tpex_margin_trading_term"
+TPEX_STOP_DT = "https://www.tpex.org.tw/openapi/v1/tpex_intraday_trading_pre"
+TPEX_EXDIV = "https://www.tpex.org.tw/openapi/v1/tpex_exright_prepost"
+TPEX_NOLIMIT = "https://www.tpex.org.tw/openapi/v1/tpex_ipo_no_limit"
 MIS_HOME = "https://mis.twse.com.tw/stock/index.jsp"
 MIS_API = "https://mis.twse.com.tw/stock/api/getStockInfo.jsp"
 OUT = os.path.join(os.path.dirname(__file__), "..", "data", "quotes.json")
+META_OUT = os.path.join(os.path.dirname(__file__), "..", "data", "meta.json")
 UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126 Safari/537.36"
 TW = timezone(timedelta(hours=8))
 
@@ -125,6 +142,194 @@ def apply_mis(q):
     return ok
 
 
+def fetch_json(url, label):
+    try:
+        data = json.loads(get(url))
+        return data if isinstance(data, list) else []
+    except Exception as e:  # noqa: BLE001
+        print(f"TWSE {label}: {e}", file=sys.stderr)
+        return []
+
+
+def build_meta(q):
+    """從證交所 OpenAPI 彙整休市日與個股輔助資訊（處置／注意、停資停券、當沖暫停、除權息、PE/殖利率/PB、官方漲跌停）。"""
+    holidays = set()
+    for row in fetch_json(TWSE_HOLIDAY, "holiday"):
+        name = (row.get("Name") or "").strip()
+        ymd = roc_to_ymd(row.get("Date"))
+        if ymd and "開始交易" not in name and "最後交易" not in name:
+            holidays.add(ymd)
+
+    m = {}
+    def entry(code):
+        return m.setdefault(code, {})
+
+    for row in fetch_json(TWSE_BWIBBU, "bwibbu"):
+        code = (row.get("Code") or "").strip()
+        if code not in q:
+            continue
+        pe, dy, pb = num(row.get("PEratio")), num(row.get("DividendYield")), num(row.get("PBratio"))
+        if pe is not None or dy is not None or pb is not None:
+            e = entry(code)
+            if pe is not None:
+                e["pe"] = round(pe, 2)
+            if dy is not None:
+                e["dy"] = round(dy, 2)
+            if pb is not None:
+                e["pb"] = round(pb, 2)
+
+    for row in fetch_json(TWSE_LIMITS, "twt84u"):
+        code = (row.get("Code") or "").strip()
+        if code not in q:
+            continue
+        hi, lo = num(row.get("TodayLimitUp")), num(row.get("TodayLimitDown"))
+        if hi and lo:
+            e = entry(code)
+            e["hi"] = hi
+            e["lo"] = lo
+
+    for row in fetch_json(TWSE_NOLIMIT, "twt88u"):
+        code = (row.get("SecurCode") or "").strip()
+        if code not in q:
+            continue
+        s, e_d = roc_to_ymd(row.get("1stTradingDate")), roc_to_ymd(row.get("5thTradingDate"))
+        if s and e_d:
+            entry(code)["noLimit"] = [s, e_d]
+
+    for row in fetch_json(TWSE_PUNISH, "punish"):
+        code = (row.get("Code") or "").strip()
+        if code not in q:
+            continue
+        period = (row.get("DispositionPeriod") or "").strip()
+        entry(code)["punish"] = period or "處置中"
+
+    for row in fetch_json(TWSE_NOTICE, "notice"):
+        code = (row.get("Code") or "").strip()
+        if code in q:
+            entry(code)["notice"] = True
+
+    for row in fetch_json(TWSE_STOP_MARGIN, "bfi84u"):
+        code = (row.get("Code") or "").strip()
+        if code not in q:
+            continue
+        s, e_d = roc_to_ymd(row.get("StartDate")), roc_to_ymd(row.get("EndDate"))
+        reason = (row.get("Reason") or "").strip()
+        if s and e_d:
+            entry(code)["stopMargin"] = [s, e_d, reason]
+
+    for row in fetch_json(TWSE_STOP_DT, "twtbau1"):
+        code = (row.get("Code") or "").strip()
+        if code not in q:
+            continue
+        s, e_d = roc_to_ymd(row.get("StartDate")), roc_to_ymd(row.get("EndDate"))
+        reason = (row.get("Reason") or "").strip()
+        if s and e_d:
+            entry(code)["stopDtSell"] = [s, e_d, reason]
+
+    today_ymd = datetime.now(TW).strftime("%Y%m%d")
+
+    for row in fetch_json(TWSE_EXDIV, "twt48u"):
+        code = (row.get("Code") or "").strip()
+        if code not in q:
+            continue
+        ymd = roc_to_ymd(row.get("Date"))
+        kind = (row.get("Exdividend") or "").strip().lstrip("除")
+        cash = num(row.get("CashDividend"))
+        if ymd and ymd >= today_ymd:
+            entry(code)["exDiv"] = [ymd, kind, round(cash, 4) if cash is not None else None]
+
+    # ── 櫃買中心（上櫃 OTC）OpenAPI ──
+    for row in fetch_json(TPEX_PERATIO, "tpex_peratio"):
+        code = (row.get("SecuritiesCompanyCode") or "").strip()
+        if code not in q:
+            continue
+        pe, dy, pb = num(row.get("PriceEarningRatio")), num(row.get("YieldRatio")), num(row.get("PriceBookRatio"))
+        if pe is not None or dy is not None or pb is not None:
+            e = entry(code)
+            if pe is not None:
+                e["pe"] = round(pe, 2)
+            if dy is not None:
+                e["dy"] = round(dy, 2)
+            if pb is not None:
+                e["pb"] = round(pb, 2)
+
+    for row in fetch_json(TPEX_PUNISH, "tpex_punish"):
+        code = (row.get("SecuritiesCompanyCode") or "").strip()
+        if code not in q:
+            continue
+        raw_p = (row.get("DispositionPeriod") or "").strip()
+        if "~" in raw_p:
+            parts = [p.strip() for p in raw_p.split("~", 1)]
+            fmt = lambda d: f"{d[:3]}/{d[3:5]}/{d[5:]}" if len(d) == 7 and d.isdigit() else d
+            period = f"{fmt(parts[0])}～{fmt(parts[1])}"
+        else:
+            period = raw_p
+        entry(code)["punish"] = period or "處置中"
+
+    for row in fetch_json(TPEX_NOTICE, "tpex_notice"):
+        code = (row.get("SecuritiesCompanyCode") or "").strip()
+        if code in q:
+            entry(code)["notice"] = True
+
+    for row in fetch_json(TPEX_STOP_MARGIN, "tpex_stop_margin"):
+        code = (row.get("SecuritiesCompanyCode") or "").strip()
+        if code not in q:
+            continue
+        s = roc_to_ymd(row.get("ShortSaleSuspensionStartDate"))
+        e_d = roc_to_ymd(row.get("ShortSaleSuspensionEndDate"))
+        reason = (row.get("Reason") or "").strip() or "暫停融券"
+        if s and e_d:
+            entry(code)["stopMargin"] = [s, e_d, reason]
+
+    for row in fetch_json(TPEX_STOP_DT, "tpex_stop_dt"):
+        code = (row.get("SecuritiesCompanyCode") or "").strip()
+        if code not in q:
+            continue
+        s = roc_to_ymd(row.get("FirstDayToSuspendSellThenBuy"))
+        e_d = roc_to_ymd(row.get("DayOfReinstatingSellThenBuy"))
+        reason = (row.get("Reason") or "").strip()
+        if s and e_d:
+            entry(code)["stopDtSell"] = [s, e_d, reason]
+
+    for row in fetch_json(TPEX_EXDIV, "tpex_exdiv"):
+        code = (row.get("SecuritiesCompanyCode") or "").strip()
+        if code not in q:
+            continue
+        ymd = roc_to_ymd(row.get("ExRrightsExDividendDate"))
+        kind = (row.get("ExRrightsExDividend") or "").strip().lstrip("除")
+        cash = num(row.get("CashDividend"))
+        if ymd and ymd >= today_ymd:
+            entry(code)["exDiv"] = [ymd, kind, round(cash, 4) if cash is not None else None]
+
+    for row in fetch_json(TPEX_NOLIMIT, "tpex_nolimit"):
+        code = (row.get("SecuritiesCompanyCode") or "").strip()
+        if code not in q:
+            continue
+        s = roc_to_ymd(row.get("StartDateForStabilizationOperation"))
+        e_d = roc_to_ymd(row.get("EndDateForStabilizationOperation"))
+        alt = roc_to_ymd(row.get("UnderwritingPrice"))
+        if s and e_d == s and alt and alt > s:
+            e_d = alt
+        if s and e_d:
+            entry(code)["noLimit"] = [s, e_d]
+
+    return {"holidays": sorted(holidays), "m": m}
+
+
+def write_if_changed(path, payload, compare_keys):
+    try:
+        with open(path, encoding="utf-8") as f:
+            old = json.load(f)
+            if all(old.get(k) == json.loads(json.dumps(payload[k], ensure_ascii=False)) for k in compare_keys):
+                return False
+    except (OSError, ValueError):
+        pass
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, separators=(",", ":"))
+    return True
+
+
 def main():
     q, errors = load_daily()
     for e in errors:
@@ -138,18 +343,19 @@ def main():
     for c in ("2330", "0050", "00981A", "6488"):
         print(c, q.get(c))
 
-    try:
-        with open(OUT, encoding="utf-8") as f:
-            if json.load(f).get("q") == json.loads(json.dumps(q, ensure_ascii=False)):
-                print("No data change; skip write.")
-                return
-    except (OSError, ValueError):
-        pass
-    data = {"updated": datetime.now(TW).strftime("%Y-%m-%d %H:%M"), "q": q}
-    os.makedirs(os.path.dirname(OUT), exist_ok=True)
-    with open(OUT, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
-    print(f"Wrote {len(q)} quotes")
+    now_str = datetime.now(TW).strftime("%Y-%m-%d %H:%M")
+    if write_if_changed(OUT, {"updated": now_str, "q": q}, ("q",)):
+        print(f"Wrote {len(q)} quotes")
+    else:
+        print("No quotes change; skip write.")
+
+    meta = build_meta(q)
+    print(f"meta: {len(meta['holidays'])} holidays, {len(meta['m'])} stocks")
+    if meta["holidays"] or meta["m"]:
+        if write_if_changed(META_OUT, {"updated": now_str, **meta}, ("holidays", "m")):
+            print(f"Wrote meta.json ({len(meta['m'])} stocks)")
+        else:
+            print("No meta change; skip write.")
 
 
 if __name__ == "__main__":
