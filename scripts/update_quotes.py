@@ -42,6 +42,8 @@ MIS_HOME = "https://mis.twse.com.tw/stock/index.jsp"
 MIS_API = "https://mis.twse.com.tw/stock/api/getStockInfo.jsp"
 MIS_ETF = "https://mis.twse.com.tw/stock/data/all_etf.txt"
 SITCA_NAV = "https://www.sitca.org.tw/ROC/Industry/IN2106.aspx?pid=IN2213_02"
+TAIFEX_SSF = "https://openapi.taifex.com.tw/v1/SingleStockFuturesMargining"
+TAIFEX_ETF_FUT = "https://openapi.taifex.com.tw/v1/SingleStockFuturesETFMargining"
 OUT = os.path.join(os.path.dirname(__file__), "..", "data", "quotes.json")
 META_OUT = os.path.join(os.path.dirname(__file__), "..", "data", "meta.json")
 UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126 Safari/537.36"
@@ -377,6 +379,21 @@ def build_meta(q):
                                 entry(tax_to_code[tds[4]])["nav"] = [round(nv, 4), round(pnv, 4) if pnv is not None else None, latest_ymd, 1, ""]
         except Exception as e:  # noqa: BLE001
             print(f"SITCA nav: {e}", file=sys.stderr)
+
+    # ── 期交所 OpenAPI：個股期貨／ETF 期貨契約對照（標準型優先，其次小型）──
+    fut_map = {}
+    for url, label in ((TAIFEX_SSF, "taifex_ssf"), (TAIFEX_ETF_FUT, "taifex_etf_fut")):
+        for row in fetch_json(url, label):
+            code = (row.get("UnderlyingSecurityCode") or "").strip().upper()
+            cid = (row.get("Contract") or "").strip().upper()
+            cname = (row.get("ContractName") or "").strip()
+            if code in q and cid:
+                lst = fut_map.setdefault(code, [])
+                if not any(x[0] == cid for x in lst):
+                    lst.append([cid, cname])
+    for code, lst in fut_map.items():
+        lst.sort(key=lambda x: (1 if x[1].startswith("小型") else 0, x[0]))
+        entry(code)["fut"] = lst[:2]
 
     return {"holidays": sorted(holidays), "m": m}
 

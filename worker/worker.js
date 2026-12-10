@@ -1,6 +1,6 @@
-// Cloudflare Worker：台股即時報價轉接（只轉送證交所 MIS 行情，只允許本站呼叫）。由 GitHub Actions 自動部署（.github/workflows/deploy-worker.yml）。
-// 用法：GET https://<你的 worker 網址>/?code=2330（即時報價）、/?nav=0050（ETF 即時預估淨值）
-const VERSION = '6';
+// Cloudflare Worker：台股即時報價轉接（轉送證交所 MIS 與期交所 MIS 行情，只允許本站呼叫）。由 GitHub Actions 自動部署（.github/workflows/deploy-worker.yml）。
+// 用法：GET https://<你的 worker 網址>/?code=2330（即時報價）、/?nav=0050（ETF 即時預估淨值）、/?fut=CDF,QFF（個股期貨即時報價）
+const VERSION = '7';
 const ALLOWED_ORIGINS = [
   'https://kckuo-ai.github.io',
 ];
@@ -8,6 +8,8 @@ const MIS_HOME = 'https://mis.twse.com.tw/stock/index.jsp';
 const MIS_API = 'https://mis.twse.com.tw/stock/api/getStockInfo.jsp';
 // 證交所「ETF 即時預估淨值」：各投信（元大、國泰…）每 15 秒回報給證交所的預估淨值，全部 ETF 一次回傳
 const MIS_ETF = 'https://mis.twse.com.tw/stock/data/all_etf.txt';
+// 期交所 MIS 個股期貨即時報價（日盤 MarketType=0、夜盤 MarketType=1）
+const TAIFEX_API = 'https://mis.taifex.com.tw/futures/api/getQuoteList';
 const UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1';
 
 let cookie = '';          // 同一個執行個體內重複使用 session cookie
@@ -98,6 +100,74 @@ async function nav(code) {
   return { code, nav: null };
 }
 
+function fnum(v, allowZero) {
+  if (v === null || v === undefined || v === '' || v === '-') return null;
+  const n = parseFloat(String(v).replace(/,/g, ''));
+  if (!Number.isFinite(n)) return null;
+  return (!allowZero && n <= 0) ? null : n;
+}
+
+async function queryTaifexOne(cid, marketType) {
+  const r = await fetch(TAIFEX_API, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'User-Agent': UA,
+      'Origin': 'https://mis.taifex.com.tw',
+      'Referer': 'https://mis.taifex.com.tw/futures/RegularSession/EquityIndices/FuturesDomestic/',
+    },
+    body: JSON.stringify({
+      MarketType: String(marketType),
+      SymbolType: 'F',
+      KindID: '',
+      CID: cid,
+      ExpireMonth: '',
+      RowSize: '全部',
+      PageNo: '',
+      SortColumn: '',
+      AscDesc: 'A',
+    }),
+  });
+  const j = await r.json();
+  const list = j && j.RtData && Array.isArray(j.RtData.QuoteList) ? j.RtData.QuoteList : [];
+  // 取第一個期貨月份（近月），排除現貨列（-S / -P）
+  const row = list.find(x => x && /-[FM]$/.test(String(x.SymbolID || '')));
+  if (!row) return null;
+  return {
+    symbol: row.SymbolID || '',
+    name: row.DispCName || '',
+    price: fnum(row.CLastPrice, false),
+    ref: fnum(row.CRefPrice, false),
+    bid: fnum(row.CBestBidPrice, false),
+    ask: fnum(row.CBestAskPrice, false),
+    vol: fnum(row.CTotalVolume, true),
+    date: row.CDate || '',
+    time: row.CTime || '',
+  };
+}
+
+const futCache = new Map();
+async function fut(cids) {
+  const key = cids.join(',');
+  const hit = futCache.get(key);
+  if (hit && Date.now() - hit.at < 5000) return hit.data;
+  const items = await Promise.all(cids.map(async cid => {
+    const [reg, night] = await Promise.allSettled([
+      queryTaifexOne(cid, '0'),
+      queryTaifexOne(cid, '1'),
+    ]);
+    return {
+      cid,
+      reg: reg.status === 'fulfilled' ? reg.value : null,
+      night: night.status === 'fulfilled' ? night.value : null,
+    };
+  }));
+  const data = { items, now: Date.now() };
+  if (futCache.size > 64) futCache.clear();
+  futCache.set(key, { at: Date.now(), data });
+  return data;
+}
+
 function cors(origin) {
   return {
     'Access-Control-Allow-Origin': origin,
@@ -116,13 +186,24 @@ export default {
     if (request.method === 'OPTIONS') return new Response(null, { headers: cors(origin) });
 
     const sp = new URL(request.url).searchParams;
+    const isFut = sp.has('fut');
     const isNav = sp.has('nav');
-    const code = (sp.get('nav') || sp.get('code') || '').toUpperCase();
-    if (!/^[0-9A-Z]{4,7}$/.test(code)) {
-      return new Response('{"error":"bad code"}', { status: 400, headers: { ...cors(origin), 'Content-Type': 'application/json' } });
+    let dataPromise;
+    if (isFut) {
+      const rawFut = (sp.get('fut') || '').trim().toUpperCase();
+      if (!/^[0-9A-Z]{2,4}(,[0-9A-Z]{2,4})?$/.test(rawFut)) {
+        return new Response('{"error":"bad fut"}', { status: 400, headers: { ...cors(origin), 'Content-Type': 'application/json' } });
+      }
+      dataPromise = fut(rawFut.split(','));
+    } else {
+      const code = (sp.get('nav') || sp.get('code') || '').toUpperCase();
+      if (!/^[0-9A-Z]{4,7}$/.test(code)) {
+        return new Response('{"error":"bad code"}', { status: 400, headers: { ...cors(origin), 'Content-Type': 'application/json' } });
+      }
+      dataPromise = isNav ? nav(code) : query(code);
     }
     try {
-      const data = isNav ? await nav(code) : await query(code);
+      const data = await dataPromise;
       return new Response(JSON.stringify(data), {
         headers: { ...cors(origin), 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' },
       });

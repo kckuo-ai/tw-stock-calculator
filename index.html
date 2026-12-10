@@ -79,6 +79,8 @@ label{display:block;font-size:12px;color:var(--sub);margin-bottom:4px}
 .q-nav b{color:var(--ink);font-weight:700;font-size:15px;font-variant-numeric:tabular-nums}
 .q-nav b.pos{color:var(--up)} .q-nav b.neg{color:var(--down)}
 .q-nav .nt{font-size:11px;margin-left:auto}
+.q-fut{background:var(--bg);border:1px solid var(--line)}
+.q-fut-note{flex-basis:100%;font-size:11px;color:var(--sub);margin-top:2px}
 .q-badges{display:inline-flex;gap:4px;align-items:center;flex-wrap:wrap}
 .q-badge{font-size:11px;font-weight:600;padding:2px 7px;border-radius:999px;line-height:1.3}
 .q-badge.warn{background:var(--up-soft);color:var(--up)}
@@ -184,6 +186,7 @@ footer{text-align:center;font-size:12px;color:var(--sub);padding:10px 0 30px}
       <div class="q-top" style="justify-content:flex-end"><span class="q-chg" id="qChg"></span></div>
       <div class="q-meta" id="qMeta"></div>
       <div class="q-nav" id="qNav" hidden></div>
+      <div class="q-nav q-fut" id="qFut" hidden></div>
       <div class="q-alerts" id="qAlerts" hidden></div>
       <div class="q-act">
         <button class="btn ghost" id="asBuy">以現價為買入價</button>
@@ -319,7 +322,7 @@ footer{text-align:center;font-size:12px;color:var(--sub);padding:10px 0 30px}
       <p>報價依序嘗試證交所即時資料、Yahoo 股價，都取不到時改用本站每日自動更新的收盤價。實際手續費、稅額以券商對帳單為準；漲跌停以昨收 ±10% 估算，處置股或新上市首五日等例外不適用。信用交易限整股（零股不得融資融券）；成數、利率與融券手續費依券商及個股公告而異，可在設定中調整；融券遇強制回補或標借時另有費用未列入。代碼 00 開頭自動判為 ETF，00 開頭且結尾為 B／C（債券型／外幣債券型）判為債券 ETF；槓桿（L）、反向（R）債券 ETF 仍課 1‰。手續費折扣以成交時直接折抵計算；若你的券商採「月退」，成交當下會先收原價手續費，折讓金額於次月退回，總成本相近。</p>
     </details>
   </section>
-  <footer>無廣告 · 無追蹤 · 設定只存在你的裝置 · 可加入主畫面離線使用<br>版本 v37（2026-12-06）</footer>
+  <footer>無廣告 · 無追蹤 · 設定只存在你的裝置 · 可加入主畫面離線使用<br>版本 v38（2026-12-10）</footer>
 </main>
 
 <button class="upd" id="upd" hidden></button>
@@ -791,7 +794,7 @@ function loadMeta(){
       if (d){
         metaDB = d;
         metaHolidays = new Set(Array.isArray(d.holidays) ? d.holidays : []);
-        if (S.quote){ showQuote(); render(); }
+        if (S.quote){ showQuote(); render(); fetchFut(S.quote.code); }
       }
       return d;
     }).catch(() => null);
@@ -934,6 +937,81 @@ function showNav(){
   box.hidden = false;
 }
 
+// 個股期貨／ETF 期貨即時參考：依 data/meta.json 對照的契約代碼，由 Worker 查詢期交所 MIS 日盤與夜盤近月報價
+let futSeq = 0;
+function fetchFut(code){
+  const box = $('qFut');
+  const futs = metaFor(code)?.fut;
+  if (!Array.isArray(futs) || !futs.length){ S.fut = null; box.hidden = true; return; }
+  showFut();
+  if (!WORKER_URL) return;
+  const my = ++futSeq;
+  const cids = futs.map(x => x[0]).filter(Boolean).slice(0, 2).join(',');
+  if (!cids){ box.hidden = true; return; }
+  getJSON(`${WORKER_URL}?fut=${encodeURIComponent(cids)}`, 10000).then(j => {
+    if (my !== futSeq || !S.quote || S.quote.code !== code) return;
+    S.fut = j && Array.isArray(j.items) ? { code, items: j.items } : null;
+    showFut();
+  }).catch(() => { if (my === futSeq && (!S.fut || S.fut.code !== code)){ S.fut = null; showFut(); } });
+}
+function pickFutSession(it){
+  if (!it) return null;
+  const has = s => !!(s && (s.price != null || s.bid != null || s.ask != null || s.ref != null));
+  const min = tpeNow().min;
+  const isNight = min >= 15 * 60 || min < 8 * 60 + 45;
+  if (isNight){
+    if (has(it.night) && (it.night.price != null || !has(it.reg) || it.reg.price == null)) return { ...it.night, session: '夜盤' };
+    if (has(it.reg)) return { ...it.reg, session: '日盤' };
+  } else {
+    if (has(it.reg)) return { ...it.reg, session: '日盤' };
+    if (has(it.night)) return { ...it.night, session: '夜盤' };
+  }
+  return null;
+}
+function fmtFutTime(date, time){
+  const md = date && String(date).length === 8 ? `${String(date).slice(4,6)}/${String(date).slice(6)}` : '';
+  const tm = time && String(time).length === 6 ? `${String(time).slice(0,2)}:${String(time).slice(2,4)}:${String(time).slice(4)}` : (time || '');
+  return [md, tm].filter(Boolean).join(' ');
+}
+function showFut(){
+  const box = $('qFut'), q = S.quote;
+  const metaFut = q ? metaFor(q.code)?.fut : null;
+  if (!q || !Array.isArray(metaFut) || !metaFut.length){ box.hidden = true; return; }
+  const data = S.fut && S.fut.code === q.code ? S.fut.items : null;
+  if (!data || !data.length){ box.hidden = true; return; }
+  const p = pickFutSession(data[0]);
+  if (!p){ box.hidden = true; return; }
+  const label = p.name || metaFut[0][1] || data[0].cid;
+  const parts = [];
+  if (p.price != null){
+    const ch = p.ref ? p.price - p.ref : 0;
+    const chPct = p.ref ? ch / p.ref * 100 : 0;
+    parts.push(`<span>${esc(label)} <b class="${sign(ch)}">${p.price.toFixed(2)}</b>${p.ref ? ` <span class="${sign(ch)}">${ch > 0 ? '▲' : ch < 0 ? '▼' : ''}${Math.abs(ch).toFixed(2)} (${chPct > 0 ? '+' : ''}${chPct.toFixed(2)}%)</span>` : ''}</span>`);
+    if (q.price){
+      const sp = p.price - q.price;
+      parts.push(`<span>價差 <b class="${sign(sp)}">${sp > 0 ? '+' : ''}${sp.toFixed(2)}</b></span>`);
+    }
+  } else {
+    const ba = (p.bid != null || p.ask != null) ? `委買 ${p.bid != null ? p.bid.toFixed(2) : '-'} / 委賣 ${p.ask != null ? p.ask.toFixed(2) : '-'}` : '';
+    const rf = p.ref != null ? `參考 ${p.ref.toFixed(2)}` : '';
+    parts.push(`<span>${esc(label)} 尚無成交${[ba, rf].filter(Boolean).length ? '（' + [ba, rf].filter(Boolean).join('・') + '）' : ''}</span>`);
+  }
+  if (p.vol != null && p.vol > 0) parts.push(`<span>量 <b>${fmtN(p.vol)}</b> 口</span>`);
+  if (data[1]){
+    const p2 = pickFutSession(data[1]);
+    if (p2 && p2.price != null){
+      const l2 = p2.name || (metaFut[1] && metaFut[1][1]) || data[1].cid;
+      parts.push(`<span>${esc(l2)} <b>${p2.price.toFixed(2)}</b>${p2.vol > 0 ? `（${fmtN(p2.vol)} 口）` : ''}</span>`);
+    }
+  }
+  const tm = fmtFutTime(p.date, p.time);
+  parts.push(`<span class="nt">期交所${esc(p.session)}${tm ? ' ' + esc(tm) : ''}</span>`);
+  const spec = typeFor(q.code) === 'stock' ? '標準 2,000 股／小型 100 股' : '標準 10,000 股／小型 1,000 股';
+  parts.push(`<span class="q-fut-note">※ 期貨價格、交易時段與現股不同（${spec}），僅供參考、不帶入試算</span>`);
+  box.innerHTML = parts.join('');
+  box.hidden = false;
+}
+
 function applyQuote(q, setPrices){
   const old = S.quote && S.quote.code === q.code ? S.quote : null;
   // 證交所快照沒有成交（z 為 "-"）時，沿用上一筆成交價，不改用委買價
@@ -948,12 +1026,12 @@ function applyQuote(q, setPrices){
   if (old && old.snap && q.snap && q.snap < old.snap) return false;
   const changed = !old;
   S.quote = q;
-  if (changed){ S.base = typeFor(q.code); S.nav = null; }
+  if (changed){ S.base = typeFor(q.code); S.nav = null; S.fut = null; }
   if (setPrices && q.price){
     S.buy = q.price.toFixed(2); S.sell = q.price.toFixed(2); S.center = 'sell'; S.sellAuto = true; setInputs();
     syncCashBe();
   }
-  showQuote(); render(); fetchNav(q.code);
+  showQuote(); render(); fetchNav(q.code); fetchFut(q.code);
   return true;
 }
 
@@ -1073,6 +1151,7 @@ function showQuote(){
   $('qAlerts').innerHTML = alerts.join('');
   $('qAlerts').hidden = !alerts.length;
   showNav();
+  showFut();
 }
 
 function msg(t, err){ $('msg').textContent = t; $('msg').className = 'msg' + (err ? ' err' : ''); }
@@ -1245,7 +1324,7 @@ else if (store.get('auto', false)){
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).catch(() => {});
 
 // ── 新版檢查：開啟或切回網頁時比對伺服器上的版本，有新版就顯示更新按鈕 ──
-const VER = 'v37';
+const VER = 'v38';
 let lastCheck = 0;
 async function checkUpdate(){
   if (Date.now() - lastCheck < 60000) return;

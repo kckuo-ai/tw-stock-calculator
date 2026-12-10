@@ -1,5 +1,5 @@
 // Service Worker：提供離線 App Shell 與最近收盤資料快取
-const CACHE_NAME = 'tw-stock-calc-v37';
+const CACHE_NAME = 'tw-stock-calc-v38';
 const APP_SHELL = [
   './',
   './index.html',
