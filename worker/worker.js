@@ -1,6 +1,6 @@
 // Cloudflare Worker：台股即時報價轉接（轉送證交所 MIS 與期交所 MIS 行情，只允許本站呼叫）。由 GitHub Actions 自動部署（.github/workflows/deploy-worker.yml）。
 // 用法：GET https://<你的 worker 網址>/?code=2330（即時報價）、/?nav=0050（ETF 即時預估淨值）、/?fut=CDF,QFF（個股期貨即時報價）
-const VERSION = '7';
+const VERSION = '8';
 const ALLOWED_ORIGINS = [
   'https://kckuo-ai.github.io',
 ];
@@ -112,8 +112,8 @@ async function queryTaifexOne(cid, marketType) {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
+      'Accept': 'application/json',
       'User-Agent': UA,
-      'Origin': 'https://mis.taifex.com.tw',
       'Referer': 'https://mis.taifex.com.tw/futures/RegularSession/EquityIndices/FuturesDomestic/',
     },
     body: JSON.stringify({
@@ -128,7 +128,9 @@ async function queryTaifexOne(cid, marketType) {
       AscDesc: 'A',
     }),
   });
-  const j = await r.json();
+  const text = await r.text();
+  if (!r.ok) throw new Error(`HTTP ${r.status}: ${text.slice(0, 100)}`);
+  const j = JSON.parse(text);
   const list = j && j.RtData && Array.isArray(j.RtData.QuoteList) ? j.RtData.QuoteList : [];
   // 取第一個期貨月份（近月），排除現貨列（-S / -P）
   const row = list.find(x => x && /-[FM]$/.test(String(x.SymbolID || '')));
@@ -156,11 +158,14 @@ async function fut(cids) {
       queryTaifexOne(cid, '0'),
       queryTaifexOne(cid, '1'),
     ]);
-    return {
+    const item = {
       cid,
       reg: reg.status === 'fulfilled' ? reg.value : null,
       night: night.status === 'fulfilled' ? night.value : null,
     };
+    if (reg.status === 'rejected') item.regErr = String(reg.reason);
+    if (night.status === 'rejected') item.nightErr = String(night.reason);
+    return item;
   }));
   const data = { items, now: Date.now() };
   if (futCache.size > 64) futCache.clear();
