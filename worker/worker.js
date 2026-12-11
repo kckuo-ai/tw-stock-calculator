@@ -1,6 +1,6 @@
-// Cloudflare Worker：台股即時報價轉接（轉送證交所 MIS 與期交所 MIS 行情，只允許本站呼叫）。由 GitHub Actions 自動部署（.github/workflows/deploy-worker.yml）。
+// Cloudflare Worker：台股即時報價轉接（轉送證交所 MIS 與個股期貨即時行情，只允許本站呼叫）。由 GitHub Actions 自動部署（.github/workflows/deploy-worker.yml）。
 // 用法：GET https://<你的 worker 網址>/?code=2330（即時報價）、/?nav=0050（ETF 即時預估淨值）、/?fut=CDF,QFF（個股期貨即時報價）
-const VERSION = '8';
+const VERSION = '9';
 const ALLOWED_ORIGINS = [
   'https://kckuo-ai.github.io',
 ];
@@ -8,8 +8,8 @@ const MIS_HOME = 'https://mis.twse.com.tw/stock/index.jsp';
 const MIS_API = 'https://mis.twse.com.tw/stock/api/getStockInfo.jsp';
 // 證交所「ETF 即時預估淨值」：各投信（元大、國泰…）每 15 秒回報給證交所的預估淨值，全部 ETF 一次回傳
 const MIS_ETF = 'https://mis.twse.com.tw/stock/data/all_etf.txt';
-// 期交所 MIS 個股期貨即時報價（日盤 MarketType=0、夜盤 MarketType=1）
-const TAIFEX_API = 'https://mis.taifex.com.tw/futures/api/getQuoteList';
+// Yahoo 奇摩股市個股期貨近月即時報價（期交所 MIS 對 Cloudflare Worker 會回 520）
+const YAHOO_FUT_API = 'https://tw.stock.yahoo.com/_td-stock/api/resource/StockServices.stockList;fields=avgPrice,orderbook;symbols=';
 const UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1';
 
 let cookie = '';          // 同一個執行個體內重複使用 session cookie
@@ -107,44 +107,16 @@ function fnum(v, allowZero) {
   return (!allowZero && n <= 0) ? null : n;
 }
 
-async function queryTaifexOne(cid, marketType) {
-  const r = await fetch(TAIFEX_API, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'Accept': 'application/json',
-      'User-Agent': UA,
-      'Referer': 'https://mis.taifex.com.tw/futures/RegularSession/EquityIndices/FuturesDomestic/',
-    },
-    body: JSON.stringify({
-      MarketType: String(marketType),
-      SymbolType: 'F',
-      KindID: '',
-      CID: cid,
-      ExpireMonth: '',
-      RowSize: '全部',
-      PageNo: '',
-      SortColumn: '',
-      AscDesc: 'A',
-    }),
-  });
-  const text = await r.text();
-  if (!r.ok) throw new Error(`HTTP ${r.status}: ${text.slice(0, 100)}`);
-  const j = JSON.parse(text);
-  const list = j && j.RtData && Array.isArray(j.RtData.QuoteList) ? j.RtData.QuoteList : [];
-  // 取第一個期貨月份（近月），排除現貨列（-S / -P）
-  const row = list.find(x => x && /-[FM]$/.test(String(x.SymbolID || '')));
-  if (!row) return null;
+function isoToTpe(iso) {
+  if (!iso) return { date: '', time: '', hour: -1 };
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return { date: '', time: '', hour: -1 };
+  const t = new Date(d.getTime() + 8 * 3600 * 1000);
+  const pad = n => String(n).padStart(2, '0');
   return {
-    symbol: row.SymbolID || '',
-    name: row.DispCName || '',
-    price: fnum(row.CLastPrice, false),
-    ref: fnum(row.CRefPrice, false),
-    bid: fnum(row.CBestBidPrice, false),
-    ask: fnum(row.CBestAskPrice, false),
-    vol: fnum(row.CTotalVolume, true),
-    date: row.CDate || '',
-    time: row.CTime || '',
+    date: `${t.getUTCFullYear()}${pad(t.getUTCMonth() + 1)}${pad(t.getUTCDate())}`,
+    time: `${pad(t.getUTCHours())}${pad(t.getUTCMinutes())}${pad(t.getUTCSeconds())}`,
+    hour: t.getUTCHours(),
   };
 }
 
@@ -153,20 +125,36 @@ async function fut(cids) {
   const key = cids.join(',');
   const hit = futCache.get(key);
   if (hit && Date.now() - hit.at < 5000) return hit.data;
-  const items = await Promise.all(cids.map(async cid => {
-    const [reg, night] = await Promise.allSettled([
-      queryTaifexOne(cid, '0'),
-      queryTaifexOne(cid, '1'),
-    ]);
-    const item = {
-      cid,
-      reg: reg.status === 'fulfilled' ? reg.value : null,
-      night: night.status === 'fulfilled' ? night.value : null,
-    };
-    if (reg.status === 'rejected') item.regErr = String(reg.reason);
-    if (night.status === 'rejected') item.nightErr = String(night.reason);
-    return item;
-  }));
+  const syms = cids.map(c => `W${c}%26`).join(',');
+  const r = await fetch(YAHOO_FUT_API + syms, {
+    headers: { 'User-Agent': UA, 'Accept': 'application/json', 'Referer': 'https://tw.stock.yahoo.com/' },
+  });
+  const text = await r.text();
+  if (!r.ok) throw new Error(`Yahoo fut HTTP ${r.status}: ${text.slice(0, 100)}`);
+  const arr = JSON.parse(text);
+  const byCid = new Map();
+  if (Array.isArray(arr)) {
+    for (const row of arr) {
+      const m = String(row && row.symbol || '').match(/^W([0-9A-Z]{2,4})&$/);
+      if (!m) continue;
+      const cid = m[1];
+      const t = isoToTpe(row.regularMarketTime);
+      const q = {
+        symbol: row.symbol || '',
+        name: row.symbolName || '',
+        price: fnum(row.price && row.price.raw, false),
+        ref: fnum(row.regularMarketPreviousClose && row.regularMarketPreviousClose.raw, false),
+        bid: fnum(row.bid && row.bid.raw, false),
+        ask: fnum(row.ask && row.ask.raw, false),
+        vol: fnum(row.volume, true),
+        date: t.date,
+        time: t.time,
+      };
+      const isNight = t.hour >= 15 || (t.hour >= 0 && t.hour < 5);
+      byCid.set(cid, isNight ? { cid, reg: null, night: q } : { cid, reg: q, night: null });
+    }
+  }
+  const items = cids.map(cid => byCid.get(cid) || { cid, reg: null, night: null });
   const data = { items, now: Date.now() };
   if (futCache.size > 64) futCache.clear();
   futCache.set(key, { at: Date.now(), data });
